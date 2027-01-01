@@ -1,11 +1,10 @@
 {
-  "id": "git-obsi-sync",
-  "name": "Git Sync",
-  "version": "1.0.6",
+  "id": "git-sync-one-repo",
+  "name": "Git Sync One Repo",
+  "version": "1.0.0",
   "minAppVersion": "1.0.1",
-  "description": "Sync your vault across all devices using your own GitHub account. Free forever.",
-  "author": "Livan Kumar",
-  "authorUrl": "https://github.com/livan116",
-  "fundingUrl": "",
+  "description": "Sync your vault with one GitHub repository, using a token limited to that repository. Fork of Git Sync.",
+  "author": "janscode33 (fork of Git Sync by Livan Kumar)",
+  "authorUrl": "https://github.com/janscode33",
   "isDesktopOnly": false
 }

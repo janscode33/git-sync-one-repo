@@ -1,9 +1,10 @@
 import * as git from "isomorphic-git";
 import diff3Merge from "diff3";
-import { requestUrl, DataAdapter } from "obsidian";
+import { DataAdapter } from "obsidian";
 import { Buffer } from "buffer/";
 import { createFsAdapter } from "./fs-adapter";
 import { isHiddenPath } from "./paths";
+import { repoRequest } from "../net";
 import {
   GIT_AUTHOR_NAME,
   GIT_AUTHOR_EMAIL,
@@ -51,6 +52,10 @@ const LOCAL_BRANCH_REF = `refs/heads/${DEFAULT_BRANCH}`;
 const TREE_MODE = "040000";
 const LINE_RE = /^.*(\r?\n|$)/gm;
 
+function tokenRejected(): never {
+  throw new Error("GitHub rejected the token. It may have expired: disconnect, then enter a new one in the plugin settings.");
+}
+
 function errCode(err: unknown): string | undefined {
   return (err as { code?: string } | null)?.code;
 }
@@ -96,8 +101,9 @@ function conflictCopyName(name: string, taken: Set<string>): string {
   return candidate;
 }
 
-// Custom HTTP client that uses Obsidian's requestUrl (mobile-safe, bypasses CORS)
-const gitHttp = {
+// Custom HTTP client that uses Obsidian's requestUrl (mobile-safe, bypasses CORS).
+// repoRequest refuses any URL outside the given repository.
+const makeGitHttp = (owner: string, repo: string) => ({
   async request({ url, method = "GET", headers = {}, body }: {
     url: string;
     method?: string;
@@ -115,7 +121,7 @@ const gitHttp = {
       bodyBuffer = merged.buffer;
     }
 
-    const response = await requestUrl({
+    const response = await repoRequest(owner, repo, {
       url,
       method,
       headers,
@@ -137,7 +143,7 @@ const gitHttp = {
       headers: response.headers,
     };
   },
-};
+});
 
 /**
  * The sync engine.
@@ -160,7 +166,8 @@ export class GitSync {
   private adapter: DataAdapter;
   private dir: string;
   private token: string;
-  private username: string;
+  private owner: string;
+  private http: ReturnType<typeof makeGitHttp>;
   private remoteUrl: string;
   private isInternal: (path: string) => boolean;
   private isExcluded: (path: string) => boolean;
@@ -170,7 +177,7 @@ export class GitSync {
     adapter: DataAdapter,
     vaultPath: string,
     token: string,
-    username: string,
+    owner: string,
     repoName: string,
     isInternal: (path: string) => boolean,
     isExcluded: (path: string) => boolean
@@ -179,8 +186,9 @@ export class GitSync {
     this.fs = createFsAdapter(adapter, vaultPath);
     this.dir = vaultPath;
     this.token = token;
-    this.username = username;
-    this.remoteUrl = `https://github.com/${username}/${repoName}.git`;
+    this.owner = owner;
+    this.http = makeGitHttp(owner, repoName);
+    this.remoteUrl = `https://github.com/${owner}/${repoName}.git`;
     this.isInternal = isInternal;
     this.isExcluded = isExcluded;
   }
@@ -202,7 +210,7 @@ export class GitSync {
   private gitOpts() {
     return {
       fs: this.fs,
-      http: gitHttp,
+      http: this.http,
       dir: this.dir,
       author: { name: GIT_AUTHOR_NAME, email: GIT_AUTHOR_EMAIL },
     };
@@ -217,15 +225,31 @@ export class GitSync {
    */
   private netOpts() {
     const token = this.token;
-    const username = this.username;
+    const username = this.owner;
     return {
       ...this.gitOpts(),
       url: this.remoteUrl,
       onAuth: () => ({ username, password: token }),
-      onAuthFailure: () => {
-        throw new Error("GitHub authentication failed. Please reconnect your account in Git Sync settings.");
-      },
+      onAuthFailure: tokenRejected,
     };
+  }
+
+  /** Throws unless the token may push to the repository. Sends nothing to it. */
+  async checkPushAccess(): Promise<void> {
+    try {
+      await git.getRemoteInfo({
+        http: this.http,
+        url: this.remoteUrl,
+        forPush: true,
+        onAuth: () => ({ username: this.owner, password: this.token }),
+      });
+    } catch (err) {
+      const status = (err as { data?: { statusCode?: number } }).data?.statusCode;
+      if (status === 401 || status === 403 || status === 404) {
+        throw new Error("The token cannot write to this repository. Set its Contents permission to Read and write.");
+      }
+      throw err;
+    }
   }
 
   /** True if HEAD resolves to a commit, i.e. the local repository is usable. */
@@ -282,9 +306,10 @@ export class GitSync {
    */
   private async safeFetch(): Promise<string | null> {
     const info = await git.getRemoteInfo({
-      http: gitHttp,
+      http: this.http,
       url: this.remoteUrl,
-      onAuth: () => ({ username: this.username, password: this.token }),
+      onAuth: () => ({ username: this.owner, password: this.token }),
+      onAuthFailure: tokenRejected,
     });
     // isomorphic-git types `refs` as any; narrow it to the shape it actually returns.
     const heads = (info.refs as RemoteRefs | undefined)?.heads;

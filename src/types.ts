@@ -1,6 +1,6 @@
 export interface PluginSettings {
-  githubToken: string;           // OAuth access token (stored locally)
-  githubUsername: string;        // Authenticated GitHub username
+  githubToken: string;           // fine-grained token, limited to one repo (stored locally)
+  repoOwner: string;             // e.g. "octocat"
   repoName: string;              // e.g. "obsidian-my-vault"
   autoSync: boolean;             // auto-sync on file changes
   syncIntervalMs: number;        // debounce window
@@ -11,7 +11,7 @@ export interface PluginSettings {
 
 export const DEFAULT_SETTINGS: PluginSettings = {
   githubToken: "",
-  githubUsername: "",
+  repoOwner: "",
   repoName: "",
   autoSync: true,
   syncIntervalMs: 3000,
@@ -19,29 +19,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   lastSyncTime: 0,
   commitMessageTemplate: "sync: {{datetime}}",
 };
-
-export interface DeviceFlowResponse {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
-  expires_in: number;
-  interval: number;
-}
-
-export interface GitHubUser {
-  login: string;
-  id: number;
-  name: string;
-  email: string;
-}
-
-export interface GitHubRepo {
-  name: string;
-  full_name: string;
-  private: boolean;
-  clone_url: string;
-  html_url: string;
-}
 
 export type SyncStatus =
   | "idle"

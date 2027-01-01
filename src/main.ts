@@ -8,7 +8,8 @@ import { ConflictModal } from "./ui/conflict-modal";
 import { GitSync } from "./sync/git-sync";
 import { SyncQueue } from "./sync/queue";
 import { makeExcludeMatcher, makeInternalMatcher } from "./sync/paths";
-import { repoExists, createRepo, vaultNameToRepoName } from "./github/api";
+import { parseRepo, verifyAccess } from "./github/api";
+import { UPSTREAM_PLUGIN_ID } from "./constants";
 
 /** How a sync was started; decides how loudly its result is reported. */
 type SyncTrigger = "manual" | "auto" | "open" | "resume";
@@ -39,8 +40,12 @@ export default class MultiSyncPlugin extends Plugin {
       callback: () => void this.triggerManualSync(),
     });
 
-    if (this.settings.githubToken && this.settings.githubUsername && this.settings.repoName) {
-      this.bootSyncEngine();
+    if (this.settings.githubToken && this.settings.repoOwner && this.settings.repoName) {
+      if (this.isUpstreamEnabled()) {
+        new Notice("Git Sync One Repo is paused: turn off the original Git Sync plugin, then restart Obsidian.", 10000);
+      } else {
+        this.bootSyncEngine();
+      }
     }
 
     this.app.workspace.onLayoutReady(() => {
@@ -111,12 +116,12 @@ export default class MultiSyncPlugin extends Plugin {
     return this.gitSync !== null;
   }
 
-  private createGitSync(repoName: string): GitSync {
+  private createGitSync(owner: string, repoName: string, token: string): GitSync {
     return new GitSync(
       this.app.vault.adapter,
       this.getVaultPath(),
-      this.settings.githubToken,
-      this.settings.githubUsername,
+      token,
+      owner,
       repoName,
       makeInternalMatcher(this.app.vault.configDir),
       // Read the patterns on every check so edits in settings apply immediately.
@@ -124,47 +129,52 @@ export default class MultiSyncPlugin extends Plugin {
     );
   }
 
+  /** The original plugin works on the same .git folder, so both running would clash. */
+  private isUpstreamEnabled(): boolean {
+    const host = this.app as unknown as { plugins?: { enabledPlugins?: Set<string> } };
+    return host.plugins?.enabledPlugins?.has(UPSTREAM_PLUGIN_ID) ?? false;
+  }
+
   /**
-   * Link this vault to its GitHub repo: create the repo if needed, then join
-   * it. Safe to run again after a failure (the settings tab offers a retry).
+   * Link this vault to one existing repository. The token is checked first and
+   * nothing is saved unless it is limited to that repository.
    */
-  async initializeRepo(): Promise<void> {
-    const { githubToken: token, githubUsername: username } = this.settings;
+  async connectRepo(repoInput: string, tokenInput: string): Promise<void> {
+    if (this.isUpstreamEnabled()) throw new Error("Turn off the original Git Sync plugin first.");
+    const ref = parseRepo(repoInput);
+    if (!ref) throw new Error("Enter the repository as owner/name.");
+    const token = tokenInput.trim();
     this.setStatus("connecting");
 
-    const vaultName = this.app.vault.getName();
-    const repoName = vaultNameToRepoName(vaultName);
-
-    if (!(await repoExists(token, username, repoName))) {
-      await createRepo(token, repoName, `Obsidian vault: ${vaultName}`);
-    }
-
-    const sync = this.createGitSync(repoName);
+    const { owner, repo } = await verifyAccess(token, ref);
+    const sync = this.createGitSync(owner, repo, token);
+    await sync.checkPushAccess();
     const outcome = await sync.connect();
 
-    // Only now is the vault really linked.
-    this.settings.repoName = repoName;
+    this.settings.githubToken = token;
+    this.settings.repoOwner = owner;
+    this.settings.repoName = repo;
     await this.saveSettings();
     this.bootSyncEngine(sync);
 
-    const verb = { published: "Created", joined: "Joined", reconnected: "Reconnected to" }[outcome];
-    new Notice(`${verb} ${username}/${repoName}. Syncing…`);
+    const verb = { published: "Connected to", joined: "Joined", reconnected: "Reconnected to" }[outcome];
+    new Notice(`${verb} ${owner}/${repo}. Syncing…`);
     await this.runSync("manual");
   }
 
-  /** Forget the GitHub account on this device (the repo and the vault are untouched). */
+  /** Forget the token on this device (the repo and the vault are untouched). */
   async disconnect(): Promise<void> {
     this.gitSync = null;
     this.syncQueue = null;
     this.settings.githubToken = "";
-    this.settings.githubUsername = "";
+    this.settings.repoOwner = "";
     this.settings.repoName = "";
     await this.saveSettings();
     this.setStatus("idle");
   }
 
   bootSyncEngine(existing?: GitSync): void {
-    this.gitSync = existing ?? this.createGitSync(this.settings.repoName);
+    this.gitSync = existing ?? this.createGitSync(this.settings.repoOwner, this.settings.repoName, this.settings.githubToken);
     this.syncQueue = new SyncQueue(
       this.gitSync,
       () => this.settings.syncIntervalMs,
@@ -175,7 +185,7 @@ export default class MultiSyncPlugin extends Plugin {
 
   async triggerManualSync(): Promise<void> {
     if (!this.gitSync) {
-      new Notice("Git Sync: not connected. Connect your GitHub account in the plugin settings.");
+      new Notice("Git Sync: not connected. Add your repository and token in the plugin settings.");
       return;
     }
     await this.runSync("manual");

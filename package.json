@@ -1,11 +1,12 @@
 {
-  "name": "obsidian-multisync",
-  "version": "1.0.6",
+  "name": "git-sync-one-repo",
+  "version": "1.0.0",
   "description": "Sync Obsidian vaults across devices via GitHub",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "node esbuild.config.mjs production"
+    "build": "node esbuild.config.mjs production",
+    "test": "tsc --noEmit --skipLibCheck && esbuild test/run.ts --bundle --platform=node --alias:obsidian=./test/obsidian-mock.ts --outfile=dist/test.cjs --log-level=warning && node --test dist/test.cjs"
   },
   "dependencies": {
     "buffer": "^6.0.3",
