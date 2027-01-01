@@ -30,6 +30,20 @@ async function getJson(url: string, token: string, { owner, repo }: RepoRef) {
   return { status: res.status, json: res.status === 200 ? (res.json as unknown) : null };
 }
 
+/** The repository is definitely unsafe to upload to, as opposed to unreachable. */
+export class UploadBlockedError extends Error {}
+
+/** Throws UploadBlockedError if the repository is public or out of reach. */
+export async function checkStillPrivate(token: string, ref: RepoRef): Promise<void> {
+  const res = await getJson(`${GITHUB_API_BASE}/repos/${ref.owner}/${ref.repo}`, token, ref);
+  if (res.status === 401) throw new UploadBlockedError("GitHub rejected the token. It may have expired: disconnect, then enter a new one in the plugin settings.");
+  if (res.status === 404) throw new UploadBlockedError(`The token can no longer see ${ref.owner}/${ref.repo}.`);
+  if (res.status !== 200) throw new Error(`Could not check that the repository is private (GitHub returned ${res.status}). Uploads will retry.`);
+  if ((res.json as { private?: boolean }).private !== true) {
+    throw new UploadBlockedError(`Uploads stopped: ${ref.owner}/${ref.repo} is public, so anyone can read your notes. Make it private again on GitHub.`);
+  }
+}
+
 /**
  * Check the token before anything is saved or synced. Throws with a message for
  * the user unless the repo is reachable and private, and the token can see no

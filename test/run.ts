@@ -6,7 +6,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { spawn, execFileSync } from "child_process";
-import { sent, DiskAdapter } from "obsidian";
+import { sent, DiskAdapter, modals, notices } from "./obsidian-mock";
 import GitSyncPlugin from "../src/main";
 import { isAllowedUrl } from "../src/net";
 import { parseRepo } from "../src/github/api";
@@ -29,6 +29,7 @@ const tokens: Record<string, any> = {
   github_pat_public: { repos: [pub], write: true },
   ghp_classic: { repos: [notes], write: true },
 };
+let flaky = false;
 const server = http.createServer((req, res) => {
   const auth = req.headers.authorization ?? "";
   const key = auth.startsWith("Basic ") ? Buffer.from(auth.slice(6), "base64").toString().split(":")[1] : auth.replace("Bearer ", "");
@@ -38,6 +39,7 @@ const server = http.createServer((req, res) => {
   if (!tok) { res.writeHead(401, { "www-authenticate": "Basic" }); return res.end(); }
   if (url.pathname === "/api/user/repos") return json(200, tok.repos.filter((r: any) => r.private));
   const m = /^\/api\/repos\/(.+)$/.exec(url.pathname);
+  if (m && flaky) return json(503, {});
   if (m) { const r = tok.repos.find((x: any) => x.full_name === m[1].toLowerCase()); return r ? json(200, r) : json(404, {}); }
   if (!tok.write && req.url!.includes("receive-pack")) { res.writeHead(403); return res.end(); }
   const cgi = spawn("git", ["http-backend"], { env: { ...process.env, GIT_PROJECT_ROOT: path.join(tmp, "srv"), GIT_HTTP_EXPORT_ALL: "1", REMOTE_USER: "me", PATH_INFO: url.pathname.replace("/git", ""), QUERY_STRING: url.search.slice(1), REQUEST_METHOD: req.method!, CONTENT_TYPE: req.headers["content-type"] ?? "", ...(req.headers["content-length"] ? { CONTENT_LENGTH: req.headers["content-length"] } : {}) } });
@@ -51,7 +53,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(status); res.end(all.subarray(i + 4));
   });
 });
-function device(name: string, upstreamOn = false) {
+function device(name: string, upstreamOn = false, secrets?: Map<string, string>) {
   const root = path.join(tmp, name);
   fs.mkdirSync(path.join(root, ".obsidian/plugins/git-sync-one-repo"), { recursive: true });
   const app = {
@@ -59,6 +61,7 @@ function device(name: string, upstreamOn = false) {
     workspace: { onLayoutReady() {} },
     plugins: { enabledPlugins: new Set(upstreamOn ? ["git-obsi-sync"] : []) },
   };
+  if (secrets) (app as any).secretStorage = { setSecret: (k: string, v: string) => { assert.match(k, /^[a-z0-9-]+$/); secrets.set(k, v); }, getSecret: (k: string) => secrets.get(k) ?? null };
   const plugin: any = new (GitSyncPlugin as any)(app);
   return {
     plugin, root,
@@ -132,6 +135,83 @@ test("an expired token gives a clear error and loses nothing", async () => {
   const saved = tokens.github_pat_good; delete tokens.github_pat_good; d.write("F.md", "eff\n");
   const r = await d.sync(); tokens.github_pat_good = saved;
   assert.match(r.error, /expired/); assert.equal(d.read("F.md"), "eff\n"); assert.equal((await d.sync()).success, true);
+});
+const onServer = () => execFileSync("git", ["-C", bare, "ls-tree", "-r", "--name-only", "main"]).toString().split("\n").filter(Boolean);
+async function connected(name: string, secrets?: Map<string, string>) {
+  const d = device(name, false, secrets); await d.plugin.onload(); await d.plugin.connectRepo("me/notes", "github_pat_good"); return d;
+}
+test("a file over 50 MB is skipped and everything else syncs", async () => {
+  const d = await connected("big");
+  d.write("small-then-big.md", "v1\n"); await d.sync();
+  fs.writeFileSync(path.join(d.root, "huge.bin"), Buffer.alloc(51 * 1024 * 1024)); fs.writeFileSync(path.join(d.root, "small-then-big.md"), Buffer.alloc(51 * 1024 * 1024, 97)); d.write("beside.md", "ok\n");
+  notices.length = 0; await d.plugin.triggerManualSync();
+  assert.ok(notices.some((n) => /over 50 MB/.test(n) && /huge\.bin/.test(n)), notices.join("|"));
+  const names = onServer(); assert.ok(names.includes("beside.md")); assert.ok(!names.includes("huge.bin"));
+  assert.equal(execFileSync("git", ["-C", bare, "show", "main:small-then-big.md"]).toString(), "v1\n");
+  assert.ok(d.has("huge.bin")); assert.equal(fs.statSync(path.join(d.root, "small-then-big.md")).size, 51 * 1024 * 1024);
+  fs.unlinkSync(path.join(d.root, "huge.bin")); d.write("small-then-big.md", "v2\n"); d.write("later.md", "ok\n");
+  const r = await d.sync(); assert.equal(r.success, true); assert.deepEqual(r.oversized, []); assert.ok(onServer().includes("later.md"));
+  const fresh = device("big-first"); fs.writeFileSync(path.join(fresh.root, "huge2.bin"), Buffer.alloc(51 * 1024 * 1024)); await fresh.plugin.onload();
+  await fresh.plugin.connectRepo("me/notes", "github_pat_good"); assert.ok(!onServer().includes("huge2.bin")); assert.ok(fresh.has("huge2.bin"));
+});
+test("ten or more deletions wait for an answer; other changes sync", async () => {
+  const d = await connected("del"), other = await connected("del-other");
+  for (let i = 0; i < 12; i++) d.write(`pile/n${i}.md`, `note ${i}\n`); await d.sync(); await other.sync();
+  const wipe = () => { for (let i = 0; i < 12; i++) fs.rmSync(path.join(d.root, `pile/n${i}.md`), { force: true }); };
+  const left = () => onServer().filter((f) => f.startsWith("pile/")).length;
+  wipe(); d.write("during.md", "still syncs\n"); modals.length = 0;
+  await d.plugin.runSync("auto"); assert.equal(left(), 12); assert.ok(onServer().includes("during.md")); assert.equal(modals.length, 1);
+  modals[0].close(); await d.plugin.runSync("auto"); assert.equal(modals.length, 1, "not asked twice"); assert.equal(left(), 12);
+  // the other device edits one of them meanwhile: that edit comes back
+  other.write("pile/n3.md", "edited elsewhere\n"); await other.sync(); await d.sync(); assert.equal(d.read("pile/n3.md"), "edited elsewhere\n"); wipe();
+  await d.plugin.triggerManualSync(); assert.equal(modals.length, 2);
+  await d.plugin.applyDeletionChoice("restore", modals[1].paths); assert.equal(left(), 12); assert.equal(d.read("pile/n7.md"), "note 7\n"); assert.equal(d.read("pile/n3.md"), "edited elsewhere\n");
+  wipe(); const held = (await d.sync()).heldDeletions; assert.equal(held.length, 12);
+  await d.plugin.applyDeletionChoice("delete", held); assert.equal(left(), 0); await other.sync(); assert.equal(other.has("pile/n7.md"), false);
+});
+test("moving a folder or deleting a few notes is not questioned", async () => {
+  const d = await connected("move"); for (let i = 0; i < 15; i++) d.write(`old/m${i}.md`, `move ${i}\n`); await d.sync();
+  fs.renameSync(path.join(d.root, "old"), path.join(d.root, "new")); let r = await d.sync(); assert.deepEqual(r.heldDeletions, []);
+  assert.equal(onServer().filter((f) => f.startsWith("new/")).length, 15); assert.equal(onServer().filter((f) => f.startsWith("old/")).length, 0);
+  for (let i = 0; i < 9; i++) fs.unlinkSync(path.join(d.root, `new/m${i}.md`)); r = await d.sync(); assert.deepEqual(r.heldDeletions, []); assert.equal(onServer().filter((f) => f.startsWith("new/")).length, 6);
+});
+test("keep both saves the other device's version beside yours", async () => {
+  const a = await connected("kb-a"), b = await connected("kb-b");
+  a.write("maps/c.canvas", "{\n\"v\": 0\n}"); await a.sync(); await b.sync();
+  a.write("maps/c.canvas", "{\n\"v\": 1\n}"); b.write("maps/c.canvas", "{\n\"v\": 2\n}"); await a.sync();
+  const [c] = (await b.sync()).conflictFiles; await b.plugin.gitSync.resolveConflict(c.path, c.ours, c.theirs); await a.sync();
+  for (const d of [a, b]) { assert.equal(d.read("maps/c.canvas"), "{\n\"v\": 2\n}"); const copy = fs.readdirSync(path.join(d.root, "maps")).filter((f) => /^c \(conflict .*\)\.canvas$/.test(f)); assert.equal(copy.length, 1); assert.equal(d.read(`maps/${copy[0]}`), "{\n\"v\": 1\n}"); }
+});
+test("a repository that becomes public gets no more uploads", async () => {
+  const d = await connected("pub"), o = await connected("pub-other"); await o.sync();
+  d.plugin.privateCheckedAt = 0; notes.private = false; d.write("secret.md", "s\n");
+  try {
+    o.write("incoming.md", "in\n"); assert.equal((await o.sync()).success, true); // checked within the hour
+    const r = await d.sync(); assert.match(r.error, /public/); assert.ok(!onServer().includes("secret.md")); assert.ok(d.has("incoming.md"), "downloads continue"); assert.equal(d.read("secret.md"), "s\n");
+  } finally { notes.private = true; }
+  assert.equal((await d.sync()).success, true); assert.ok(onServer().includes("secret.md"));
+  // GitHub's API unreachable: an earlier yes this session counts, none does not
+  flaky = true;
+  try {
+    d.plugin.privateCheckedAt = 1; d.write("f1.md", "1\n"); assert.equal((await d.sync()).success, true);
+    d.plugin.privateCheckedAt = 0; d.write("f2.md", "2\n"); assert.match((await d.sync()).error, /retry/);
+  } finally { flaky = false; }
+  assert.equal((await d.sync()).success, true);
+});
+test("upgrading from 1.0.0 moves the token out of the settings file", async () => {
+  const old = await connected("up"); assert.equal(old.plugin.data.githubToken, "github_pat_good", "no secret storage: unchanged");
+  const secrets = new Map<string, string>(); const d = device("up", false, secrets); d.plugin.data = { ...old.plugin.data, excludePatterns: ["x/*"] };
+  await d.plugin.onload(); assert.equal(d.plugin.data.githubToken, ""); assert.deepEqual([...secrets.values()], ["github_pat_good"]); assert.deepEqual(d.plugin.data.excludePatterns, ["x/*"]);
+  d.write("upgraded.md", "u\n"); await d.plugin.triggerManualSync(); assert.ok(onServer().includes("upgraded.md")); assert.ok(!JSON.stringify(d.plugin.data).includes("github_pat"));
+  const again = device("up", false, secrets); again.plugin.data = d.plugin.data; await again.plugin.onload(); assert.equal(again.plugin.settings.githubToken, "github_pat_good"); assert.equal(again.plugin.isSyncReady(), true);
+  const broken = device("up2", false, { set() { throw new Error("locked"); }, get: () => null } as any); broken.plugin.data = { ...old.plugin.data }; await broken.plugin.onload(); await broken.plugin.saveSettings(); assert.equal(broken.plugin.data.githubToken, "github_pat_good", "kept when secret storage fails");
+  await again.plugin.disconnect(); assert.deepEqual([...secrets.values()], [""]); assert.equal(again.plugin.data.githubToken, "");
+  const lost = device("up3", false, new Map()); lost.plugin.data = { ...d.plugin.data }; notices.length = 0; await lost.plugin.onload(); assert.ok(notices.some((n) => /token is missing/.test(n)));
+});
+test("disconnecting cancels a sync that was waiting", async () => {
+  const d = await connected("disc"); d.plugin.settings.syncIntervalMs = 50; const q = d.plugin.syncQueue; d.write("after.md", "no\n"); q.enqueue();
+  await d.plugin.disconnect(); q.enqueue(); await q.flushNow(); await new Promise((r) => setTimeout(r, 250)); assert.ok(!onServer().includes("after.md"));
+  const c = await connected("disc2"); c.plugin.settings.syncIntervalMs = 50; c.write("auto.md", "yes\n"); c.plugin.syncQueue.enqueue(); await new Promise((r) => setTimeout(r, 2500)); assert.ok(onServer().includes("auto.md"), "the timer itself works");
 });
 test("nothing else was contacted", () => {
   for (const s of sent) assert.match(s, /^(GET|POST) https:\/\/(github\.com\/me\/notes\.git\/|api\.github\.com\/(repos\/me\/(notes|site)$|user\/repos\?visibility=private))/);

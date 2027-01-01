@@ -6,6 +6,7 @@ const STATUS_ICONS: Record<SyncStatus, string> = {
   pulling:    "↓ Syncing…",
   pushing:    "↑ Syncing…",
   conflict:   "⚠ Conflict",
+  waiting:    "⚠ Deletions waiting",
   error:      "✗ Sync Error",
   connecting: "… Connecting",
 };

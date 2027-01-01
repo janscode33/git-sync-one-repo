@@ -35,7 +35,8 @@ export const notices: string[] = [];
 export class Notice { constructor(m: string) { notices.push(m); } }
 export const Platform = { isMobile: true };
 export class FileSystemAdapter {}
-export class Modal { constructor(public app: any) {} open() {} close() {} }
+export const modals: any[] = [];
+export class Modal { contentEl = { empty() {} }; onClose() {} constructor(public app: any) {} open() { modals.push(this); } close() { this.onClose(); } }
 export class Setting {}
 export class Component {}
 export const MarkdownRenderer = {};

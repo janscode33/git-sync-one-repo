@@ -10,6 +10,8 @@ import {
   GIT_AUTHOR_EMAIL,
   GIT_DIR,
   DEFAULT_BRANCH,
+  MAX_FILE_BYTES,
+  MASS_DELETE_COUNT,
 } from "../constants";
 import { ConflictFile, SyncResult } from "../types";
 
@@ -171,7 +173,11 @@ export class GitSync {
   private remoteUrl: string;
   private isInternal: (path: string) => boolean;
   private isExcluded: (path: string) => boolean;
+  private beforeUpload: () => Promise<void>;
   private lock: Promise<unknown> = Promise.resolve();
+  /** Set by the last commitLocal; reported with the sync result. */
+  private heldDeletions: string[] = [];
+  private oversized: string[] = [];
 
   constructor(
     adapter: DataAdapter,
@@ -180,7 +186,9 @@ export class GitSync {
     owner: string,
     repoName: string,
     isInternal: (path: string) => boolean,
-    isExcluded: (path: string) => boolean
+    isExcluded: (path: string) => boolean,
+    /** Throws when nothing may be uploaded right now. */
+    beforeUpload: () => Promise<void>
   ) {
     this.adapter = adapter;
     this.fs = createFsAdapter(adapter, vaultPath);
@@ -191,6 +199,7 @@ export class GitSync {
     this.remoteUrl = `https://github.com/${owner}/${repoName}.git`;
     this.isInternal = isInternal;
     this.isExcluded = isExcluded;
+    this.beforeUpload = beforeUpload;
   }
 
   // ── Plumbing ──────────────────────────────────────────────────────────────
@@ -364,6 +373,43 @@ export class GitSync {
     return out;
   }
 
+  private async isOversized(path: string): Promise<boolean> {
+    return ((await this.adapter.stat(path))?.size ?? 0) > MAX_FILE_BYTES;
+  }
+
+  /**
+   * Which missing files must not be committed as deletions yet. Files that only
+   * moved (the same content was added elsewhere) and files the user has already
+   * approved do not count.
+   */
+  private async findHeldDeletions(
+    missing: string[],
+    added: string[],
+    approved: Set<string>
+  ): Promise<Map<string, string>> {
+    const held = new Map<string, string>();
+    if (missing.length < MASS_DELETE_COUNT) return held;
+
+    const addedOids = new Map<string, number>();
+    for (const path of added) {
+      if (await this.isOversized(path)) continue;
+      const oid = await this.diskOid(path);
+      if (oid) addedOids.set(oid, (addedOids.get(oid) ?? 0) + 1);
+    }
+    const files: FileChange[] = [];
+    await this.diffTrees(null, await this.localHead(), "", files);
+    const oidOf = new Map(files.map((f) => [f.path, f.to]));
+
+    for (const path of missing) {
+      const oid = oidOf.get(path);
+      if (!oid || approved.has(path)) continue;
+      const moved = addedOids.get(oid) ?? 0;
+      if (moved > 0) addedOids.set(oid, moved - 1);
+      else held.set(path, oid);
+    }
+    return held.size >= MASS_DELETE_COUNT ? held : new Map<string, string>();
+  }
+
   // ── Committing local changes ──────────────────────────────────────────────
 
   /**
@@ -374,7 +420,13 @@ export class GitSync {
    * Returns the new commit id, or null if there was nothing to commit.
    * Passing `parents` always creates a commit (used to complete a merge).
    */
-  private async commitLocal(message: string, parents?: string[]): Promise<string | null> {
+  private async commitLocal(
+    message: string,
+    parents?: string[],
+    approved: Set<string> = new Set()
+  ): Promise<string | null> {
+    this.heldDeletions = [];
+    this.oversized = [];
     const born = await this.hasLocalBranch();
     let changed = false;
 
@@ -387,8 +439,28 @@ export class GitSync {
         dir: this.dir,
         filter: (f) => this.isUploadable(f),
       });
+      const held = await this.findHeldDeletions(
+        rows.filter(([, head, work]) => head === 1 && work === 0).map(([file]) => file),
+        rows.filter(([, head, work]) => head === 0 && work === 2).map(([file]) => file),
+        approved
+      );
+      this.heldDeletions = [...held.keys()];
       for (const [file, head, work, stage] of rows) {
         if (head === 1 && work === 1 && stage === 1) continue;
+        const heldOid = held.get(file);
+        if (heldOid) {
+          // Keep it in the commit. An interrupted sync may already have unstaged it.
+          if (stage === 0) {
+            await git.updateIndex({ fs: this.fs, dir: this.dir, filepath: file, oid: heldOid, mode: 0o100644, add: true });
+          }
+          continue;
+        }
+        if (work !== 0 && (await this.isOversized(file))) {
+          // The repository keeps the last version that fitted, if there was one.
+          this.oversized.push(file);
+          if (stage === 2 || stage === 3) await git.resetIndex({ fs: this.fs, dir: this.dir, filepath: file });
+          continue;
+        }
         if (work === 0) {
           if (stage !== 0) await git.remove({ fs: this.fs, dir: this.dir, filepath: file });
           if (head !== 0 || stage !== 0) changed = true;
@@ -404,6 +476,10 @@ export class GitSync {
       }
     } else {
       for (const file of await this.listVaultFiles()) {
+        if (await this.isOversized(file)) {
+          this.oversized.push(file);
+          continue;
+        }
         try {
           // Not forced: a .gitignore in the vault is respected, as statusMatrix does above.
           await git.add({ fs: this.fs, dir: this.dir, filepath: file });
@@ -748,12 +824,20 @@ export class GitSync {
    * merge again (a few times) instead of failing.
    */
   private async exchange(): Promise<ConflictFile[]> {
+    // Downloads still go ahead when uploads are not allowed.
+    let blocked: unknown = null;
+    try {
+      await this.beforeUpload();
+    } catch (err) {
+      blocked = err;
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       const remote = await this.safeFetch();
       if (remote) {
         const conflicts = await this.integrate(remote);
         if (conflicts.length > 0) return conflicts;
       }
+      if (blocked) throw blocked;
       if (remote === (await this.localHead())) return []; // nothing to push
       try {
         await git.push({ ...this.netOpts(), ref: DEFAULT_BRANCH });
@@ -801,12 +885,18 @@ export class GitSync {
   /**
    * Full sync: commit local changes, fetch, merge, push.
    * Used for auto-sync, manual sync, and on open / resume.
+   * `approvedDeletions` are missing files the user agreed to delete everywhere.
    */
-  sync(): Promise<SyncResult> {
+  sync(approvedDeletions: string[] = []): Promise<SyncResult> {
     return this.exclusive(async () => {
       try {
-        const conflicts = await this.syncInner();
-        return { success: conflicts.length === 0, conflictFiles: conflicts };
+        const conflicts = await this.syncInner(new Set(approvedDeletions));
+        return {
+          success: conflicts.length === 0,
+          conflictFiles: conflicts,
+          heldDeletions: this.heldDeletions,
+          oversized: this.oversized,
+        };
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : String(error);
         return { success: false, conflictFiles: [], error: msg };
@@ -815,7 +905,9 @@ export class GitSync {
   }
 
   /** The body of sync(); callers must hold the lock. Returns open conflicts. */
-  private async syncInner(): Promise<ConflictFile[]> {
+  private async syncInner(approved: Set<string> = new Set()): Promise<ConflictFile[]> {
+    this.heldDeletions = [];
+    this.oversized = [];
     if (!(await this.isInitialized())) await this.connectInner(); // repair a damaged .git
 
     const pending = await this.readMergeState();
@@ -823,19 +915,42 @@ export class GitSync {
     if (pending) await this.dropLegacyMerge(pending);
 
     const now = new Date().toISOString().replace("T", " ").slice(0, 19);
-    await this.commitLocal(`sync: ${now}`);
+    await this.commitLocal(`sync: ${now}`, undefined, approved);
     return this.exchange();
+  }
+
+  /** Put back files that are missing here, from this device's last commit. */
+  restoreFiles(paths: string[]): Promise<void> {
+    return this.exclusive(async () => {
+      const head = await this.localHead();
+      for (const path of paths) {
+        if (await this.adapter.exists(path)) continue;
+        const { blob } = await git.readBlob({ fs: this.fs, dir: this.dir, oid: head, filepath: path });
+        const slash = path.lastIndexOf("/");
+        if (slash > 0) await this.ensureFolder(path.slice(0, slash));
+        await this.fs.promises.writeFile(this.abs(path), blob);
+      }
+    });
   }
 
   /**
    * Record the user's decision for one conflicted file. When the last file is
    * resolved the merge is committed (with both parents) and synced.
+   * `copyContent` is saved next to the file under a "conflict" name (keep both).
    */
-  resolveConflict(filepath: string, resolvedContent: string): Promise<ResolveOutcome> {
+  resolveConflict(filepath: string, resolvedContent: string, copyContent?: string): Promise<ResolveOutcome> {
     return this.exclusive(async () => {
       const state = await this.readMergeState();
       if (!state) return { remaining: 0, newConflicts: [] };
 
+      if (copyContent !== undefined) {
+        const slash = filepath.lastIndexOf("/");
+        const folder = slash > 0 ? filepath.slice(0, slash) : "";
+        let taken: string[] = [];
+        try { taken = await this.fs.promises.readdir(this.abs(folder)); } catch { /* folder is gone */ }
+        const name = conflictCopyName(filepath.slice(slash + 1), new Set(taken));
+        await this.fs.promises.writeFile(this.abs(folder ? `${folder}/${name}` : name), copyContent);
+      }
       await this.fs.promises.writeFile(this.abs(filepath), resolvedContent);
       if (state.v !== 2) {
         // A conflict left by 1.0.5: keep this decision and redo the merge.

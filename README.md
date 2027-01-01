@@ -12,6 +12,15 @@ This is a fork of [Git Sync](https://github.com/livan116/github-valut-sync) 1.0.
 - The plugin never creates repositories, and refuses public ones.
 - It won't run while the original Git Sync is enabled in the same vault.
 
+Added in 1.1.0:
+
+- Files over 50 MB are skipped with a warning. GitHub refuses files over 100 MB, and one of them used to block every later sync.
+- When 10 or more files disappear from a device at once, they are kept everywhere else until you choose **Delete everywhere** or **Restore them**. Other changes keep syncing. Moved files don't count.
+- Conflicts have a **Keep Both** button, which saves the other device's version as a copy next to yours.
+- The repository is checked to still be private when uploading, at most once an hour. If it is public, uploads stop and downloads continue.
+- The token is kept in Obsidian's secret storage (Obsidian 1.11.4 or later).
+- Disconnecting cancels a sync that was waiting to start.
+
 ## Setup
 
 1. On GitHub: Settings → Developer settings → Personal access tokens → Fine-grained tokens.
@@ -26,7 +35,9 @@ The repository must already exist, be private, and use a branch called `main`.
 
 - GitHub doesn't let a token report its exact scope. If a token also covers *public* repositories, the plugin can't tell, so choose only one repository when you make it.
 - The scope is checked when you connect. If you widen the token on GitHub later, the plugin won't notice.
-- The token is stored unencrypted in this plugin's `data.json` on each device. The `.obsidian` folder is never synced, so it isn't uploaded, but other plugins on that device could read it.
+- On Obsidian older than 1.11.4, the token is stored unencrypted in this plugin's `data.json`. The `.obsidian` folder is never synced, so it isn't uploaded. Either way, other plugins on the same device may be able to read the token.
+- The deletion question only protects against deletions made on a device running 1.1.0 or later.
+- Going back to 1.0.0 means entering the token again.
 - Plugins, themes and settings are not synced between devices.
 
 ## Development

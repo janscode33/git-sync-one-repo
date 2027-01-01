@@ -1,5 +1,5 @@
 export interface PluginSettings {
-  githubToken: string;           // fine-grained token, limited to one repo (stored locally)
+  githubToken: string;           // fine-grained token; empty on disk when Obsidian's secret storage holds it
   repoOwner: string;             // e.g. "octocat"
   repoName: string;              // e.g. "obsidian-my-vault"
   autoSync: boolean;             // auto-sync on file changes
@@ -25,6 +25,7 @@ export type SyncStatus =
   | "pulling"
   | "pushing"
   | "conflict"
+  | "waiting"
   | "error"
   | "connecting";
 
@@ -38,4 +39,8 @@ export interface SyncResult {
   success: boolean;
   conflictFiles: ConflictFile[];
   error?: string;
+  /** Files missing on this device whose deletion needs the user's approval. */
+  heldDeletions?: string[];
+  /** Files too large to upload. */
+  oversized?: string[];
 }

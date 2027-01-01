@@ -5,11 +5,13 @@ import { PluginSettings, DEFAULT_SETTINGS, SyncStatus, ConflictFile, SyncResult 
 import { MultiSyncSettingsTab } from "./ui/settings-tab";
 import { StatusBarItem } from "./ui/status-bar";
 import { ConflictModal } from "./ui/conflict-modal";
+import { DeletionModal } from "./ui/deletion-modal";
+import { TokenStore } from "./token-store";
 import { GitSync } from "./sync/git-sync";
 import { SyncQueue } from "./sync/queue";
 import { makeExcludeMatcher, makeInternalMatcher } from "./sync/paths";
-import { parseRepo, verifyAccess } from "./github/api";
-import { UPSTREAM_PLUGIN_ID } from "./constants";
+import { checkStillPrivate, parseRepo, UploadBlockedError, verifyAccess } from "./github/api";
+import { PRIVACY_CHECK_MS, UPSTREAM_PLUGIN_ID } from "./constants";
 
 /** How a sync was started; decides how loudly its result is reported. */
 type SyncTrigger = "manual" | "auto" | "open" | "resume";
@@ -25,6 +27,15 @@ export default class MultiSyncPlugin extends Plugin {
   private conflictModalOpen = false;
   /** Last background error shown as a notice, so the same error is not repeated. */
   private lastErrorNotice = "";
+  private tokenStore!: TokenStore;
+  /** True when secret storage holds the token, so it must not be written to disk. */
+  private tokenIsSecret = false;
+  /** When the repository was last confirmed private (0 = not since Obsidian opened). */
+  private privateCheckedAt = 0;
+  private deletionModalOpen = false;
+  /** Deletions the user chose to decide on later; not asked again until they change. */
+  private postponedDeletions = "";
+  private lastOversizedNotice = "";
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -46,6 +57,8 @@ export default class MultiSyncPlugin extends Plugin {
       } else {
         this.bootSyncEngine();
       }
+    } else if (this.settings.repoOwner && this.settings.repoName) {
+      new Notice("Git Sync One Repo: this device's token is missing. Enter it again in the plugin settings.", 10000);
     }
 
     this.app.workspace.onLayoutReady(() => {
@@ -101,10 +114,22 @@ export default class MultiSyncPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     const saved = ((await this.loadData()) ?? {}) as Partial<PluginSettings>;
     this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+
+    this.tokenStore = new TokenStore(this.app);
+    const { githubToken, repoOwner, repoName } = this.settings;
+    if (!repoOwner || !repoName) return;
+    if (githubToken) {
+      // From 1.0.0, or an Obsidian without secret storage: move it if possible.
+      this.tokenIsSecret = this.tokenStore.save(repoOwner, repoName, githubToken);
+      if (this.tokenIsSecret) await this.saveSettings();
+    } else {
+      this.settings.githubToken = this.tokenStore.read(repoOwner, repoName);
+      this.tokenIsSecret = this.settings.githubToken !== "";
+    }
   }
 
   async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+    await this.saveData(this.tokenIsSecret ? { ...this.settings, githubToken: "" } : this.settings);
   }
 
   setStatus(status: SyncStatus, detail?: string): void {
@@ -125,8 +150,25 @@ export default class MultiSyncPlugin extends Plugin {
       repoName,
       makeInternalMatcher(this.app.vault.configDir),
       // Read the patterns on every check so edits in settings apply immediately.
-      (path) => makeExcludeMatcher(this.settings.excludePatterns)(path)
+      (path) => makeExcludeMatcher(this.settings.excludePatterns)(path),
+      () => this.ensurePrivate(owner, repoName, token)
     );
+  }
+
+  /**
+   * Called before every upload. Asks GitHub at most once an hour. If GitHub
+   * cannot be asked, an earlier answer from this session still counts.
+   */
+  private async ensurePrivate(owner: string, repo: string, token: string): Promise<void> {
+    if (Date.now() - this.privateCheckedAt < PRIVACY_CHECK_MS) return;
+    try {
+      await checkStillPrivate(token, { owner, repo });
+      this.privateCheckedAt = Date.now();
+    } catch (err) {
+      if (err instanceof UploadBlockedError) this.privateCheckedAt = 0;
+      else if (this.privateCheckedAt > 0) return;
+      throw err;
+    }
   }
 
   /** The original plugin works on the same .git folder, so both running would clash. */
@@ -147,6 +189,7 @@ export default class MultiSyncPlugin extends Plugin {
     this.setStatus("connecting");
 
     const { owner, repo } = await verifyAccess(token, ref);
+    this.privateCheckedAt = Date.now();
     const sync = this.createGitSync(owner, repo, token);
     await sync.checkPushAccess();
     const outcome = await sync.connect();
@@ -154,6 +197,7 @@ export default class MultiSyncPlugin extends Plugin {
     this.settings.githubToken = token;
     this.settings.repoOwner = owner;
     this.settings.repoName = repo;
+    this.tokenIsSecret = this.tokenStore.save(owner, repo, token);
     await this.saveSettings();
     this.bootSyncEngine(sync);
 
@@ -164,8 +208,13 @@ export default class MultiSyncPlugin extends Plugin {
 
   /** Forget the token on this device (the repo and the vault are untouched). */
   async disconnect(): Promise<void> {
+    this.syncQueue?.cancel(); // a sync waiting for its timer must not run any more
     this.gitSync = null;
     this.syncQueue = null;
+    this.tokenStore.clear(this.settings.repoOwner, this.settings.repoName);
+    this.tokenIsSecret = false;
+    this.privateCheckedAt = 0;
+    this.postponedDeletions = "";
     this.settings.githubToken = "";
     this.settings.repoOwner = "";
     this.settings.repoName = "";
@@ -174,6 +223,7 @@ export default class MultiSyncPlugin extends Plugin {
   }
 
   bootSyncEngine(existing?: GitSync): void {
+    this.syncQueue?.cancel();
     this.gitSync = existing ?? this.createGitSync(this.settings.repoOwner, this.settings.repoName, this.settings.githubToken);
     this.syncQueue = new SyncQueue(
       this.gitSync,
@@ -220,6 +270,14 @@ export default class MultiSyncPlugin extends Plugin {
       this.lastErrorNotice = "";
       this.settings.lastSyncTime = Date.now();
       await this.saveSettings();
+      this.reportOversized(result.oversized ?? [], trigger);
+      const held = result.heldDeletions ?? [];
+      if (held.length > 0) {
+        this.setStatus("waiting");
+        this.askAboutDeletions(held, trigger);
+        return;
+      }
+      this.postponedDeletions = "";
       this.setStatus("idle");
       if (trigger === "manual") new Notice("Vault synced.");
       return;
@@ -234,14 +292,52 @@ export default class MultiSyncPlugin extends Plugin {
     console.error(`Git Sync (${trigger}):`, msg);
   }
 
+  /** Name the files that are too large, once per set of files (always on a manual sync). */
+  private reportOversized(paths: string[], trigger: SyncTrigger): void {
+    const key = paths.join("\n");
+    if (paths.length > 0 && (trigger === "manual" || key !== this.lastOversizedNotice)) {
+      const more = paths.length > 3 ? ` and ${paths.length - 3} more` : "";
+      new Notice(`Not synced, over 50 MB: ${paths.slice(0, 3).join(", ")}${more}. Everything else is syncing.`, 10000);
+    }
+    this.lastOversizedNotice = key;
+  }
+
+  private askAboutDeletions(paths: string[], trigger: SyncTrigger): void {
+    const key = paths.join("\n");
+    if (this.deletionModalOpen || (trigger !== "manual" && key === this.postponedDeletions)) return;
+    this.deletionModalOpen = true;
+    new DeletionModal(this.app, paths, (choice) => {
+      this.deletionModalOpen = false;
+      if (choice === "later") {
+        this.postponedDeletions = key;
+        new Notice("Nothing was deleted elsewhere. Run “Sync vault now” to decide.");
+        return;
+      }
+      void this.applyDeletionChoice(choice, paths);
+    }).open();
+  }
+
+  private async applyDeletionChoice(choice: "delete" | "restore", paths: string[]): Promise<void> {
+    const sync = this.gitSync;
+    if (!sync) return;
+    try {
+      if (choice === "restore") await sync.restoreFiles(paths);
+      await this.report(await sync.sync(choice === "delete" ? paths : []), "manual");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus("error", msg);
+      new Notice(`Git Sync error: ${msg}`);
+    }
+  }
+
   private showConflictModal(conflicts: ConflictFile[]): void {
     if (this.conflictModalOpen) return;
     this.conflictModalOpen = true;
     let queued: ConflictFile[] | null = null;
-    const modal = new ConflictModal(this.app, conflicts, async (filepath, resolved) => {
+    const modal = new ConflictModal(this.app, conflicts, async (filepath, resolved, copy) => {
       if (!this.gitSync) return;
       try {
-        const { remaining, newConflicts } = await this.gitSync.resolveConflict(filepath, resolved);
+        const { remaining, newConflicts } = await this.gitSync.resolveConflict(filepath, resolved, copy);
         if (remaining > 0) return;
         if (newConflicts.length > 0) {
           // Another device changed the same files again meanwhile: ask again

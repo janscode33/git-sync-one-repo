@@ -2,7 +2,7 @@ import { App, Modal, Setting, Component } from "obsidian";
 import { ConflictFile } from "../types";
 import { diffSummary } from "../sync/conflict";
 
-type ResolveCallback = (filepath: string, resolvedContent: string) => Promise<void>;
+type ResolveCallback = (filepath: string, resolvedContent: string, copyContent?: string) => Promise<void>;
 
 export class ConflictModal extends Modal {
   private conflicts: ConflictFile[];
@@ -86,6 +86,14 @@ export class ConflictModal extends Modal {
           })
       )
       .addButton((btn) =>
+        btn
+          .setButtonText("Keep Both")
+          .setTooltip("Keeps your version and saves the other device's as a copy next to it")
+          .onClick(async () => {
+            await this.resolve(conflict, conflict.ours, conflict.theirs);
+          })
+      )
+      .addButton((btn) =>
         btn.setButtonText("Open in Editor").onClick(() => {
           this.close();
           void this.app.workspace.openLinkText(conflict.path, "", true);
@@ -93,8 +101,8 @@ export class ConflictModal extends Modal {
       );
   }
 
-  private async resolve(conflict: ConflictFile, content: string): Promise<void> {
-    await this.onResolve(conflict.path, content);
+  private async resolve(conflict: ConflictFile, content: string, copy?: string): Promise<void> {
+    await this.onResolve(conflict.path, content, copy);
     this.currentIndex++;
     if (this.currentIndex < this.conflicts.length) {
       this.renderCurrent();

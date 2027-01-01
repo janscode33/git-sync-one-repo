@@ -12,6 +12,7 @@ export class SyncQueue {
   private dirty = false;
   private debounceTimer: number | null = null;
   private running = false;
+  private cancelled = false;
 
   constructor(
     private gitSync: GitSync,
@@ -22,9 +23,18 @@ export class SyncQueue {
 
   /** Note a change and (re)start the debounce timer. */
   enqueue(): void {
+    if (this.cancelled) return;
     this.dirty = true;
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = window.setTimeout(() => void this.flush(), this.delayMs());
+  }
+
+  /** Drop pending changes and never sync again (disconnecting). */
+  cancel(): void {
+    this.cancelled = true;
+    this.dirty = false;
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
   }
 
   /** Sync now if there are pending changes (app going to background / closing). */
@@ -38,13 +48,14 @@ export class SyncQueue {
 
   private async flush(): Promise<void> {
     this.debounceTimer = null;
-    if (this.running || !this.dirty) return;
+    if (this.cancelled || this.running || !this.dirty) return;
 
     this.running = true;
     this.dirty = false;
     try {
       this.onStart();
-      this.onResult(await this.gitSync.sync());
+      const result = await this.gitSync.sync();
+      if (!this.cancelled) this.onResult(result);
     } finally {
       this.running = false;
       // Edits made while that sync was running need another pass.
