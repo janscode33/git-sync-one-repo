@@ -78,11 +78,13 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Auto-sync")
-      .setDesc("Automatically sync when files are modified.")
+      .setDesc(
+        "Off: nothing is uploaded or downloaded until you save, with the Save button in the ribbon, " +
+        "the status bar or “Sync vault now”. Each save is one commit. Set this on each device."
+      )
       .addToggle((toggle) =>
         toggle.setValue(settings.autoSync).onChange(async (val) => {
-          settings.autoSync = val;
-          await this.plugin.saveSettings();
+          await this.plugin.setAutoSync(val);
         })
       );
 

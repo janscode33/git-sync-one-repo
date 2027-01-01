@@ -35,6 +35,7 @@ export const notices: string[] = [];
 export class Notice { constructor(m: string) { notices.push(m); } }
 export const Platform = { isMobile: true };
 export class FileSystemAdapter {}
+export class TextFileView {}
 export const modals: any[] = [];
 export class Modal { contentEl = { empty() {} }; onClose() {} constructor(public app: any) {} open() { modals.push(this); } close() { this.onClose(); } }
 export class Setting {}
@@ -47,5 +48,6 @@ export class Plugin {
   async loadData() { return this.data; }
   async saveData(d: any) { this.data = JSON.parse(JSON.stringify(d)); }
   addStatusBarItem() { return { addClass() {}, setText() {}, setAttribute() {}, addEventListener() {} }; }
+  addRibbonIcon(_i: string, _t: string, cb: () => void) { const el: any = { on: new Set(), click: cb, toggleClass(c: string, v: boolean) { v ? el.on.add(c) : el.on.delete(c); }, setAttribute() {} }; return el; }
   addSettingTab() {} addCommand() {} registerEvent() {} registerDomEvent() {} registerInterval(t: any) { clearInterval(t); }
 }

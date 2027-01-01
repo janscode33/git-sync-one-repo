@@ -1,6 +1,6 @@
 // MUST stay first: defines the global Buffer on mobile before anything else loads.
 import "./buffer-shim";
-import { Plugin, Notice, Platform, TAbstractFile, FileSystemAdapter } from "obsidian";
+import { Plugin, Notice, Platform, TAbstractFile, TextFileView, FileSystemAdapter } from "obsidian";
 import { PluginSettings, DEFAULT_SETTINGS, SyncStatus, ConflictFile, SyncResult } from "./types";
 import { MultiSyncSettingsTab } from "./ui/settings-tab";
 import { StatusBarItem } from "./ui/status-bar";
@@ -22,12 +22,18 @@ const RESUME_SYNC_AFTER_MS = 60_000;
 /** How often to look whether a check for other devices' changes is due. */
 const CHECK_TICK_MS = 10_000;
 
+/** Save-on-click mode: look for unsaved changes once edits have paused this long. */
+const UNSAVED_DELAY_MS = 1_500;
+
 /** No check this soon after a key press or tap, so a file is not replaced mid-edit. */
 const IDLE_BEFORE_CHECK_MS = 5_000;
 
 export default class MultiSyncPlugin extends Plugin {
   settings!: PluginSettings;
   private statusBar!: StatusBarItem;
+  private status: SyncStatus = "idle";
+  private saveButton: HTMLElement | null = null;
+  private unsavedTimer: number | null = null;
   private gitSync: GitSync | null = null;
   private syncQueue: SyncQueue | null = null;
   private conflictModalOpen = false;
@@ -55,6 +61,9 @@ export default class MultiSyncPlugin extends Plugin {
     this.statusBar = new StatusBarItem(this);
     this.statusBar.onClick(() => void this.triggerManualSync());
 
+    // Also carries the unsaved marker: mobile has no status bar.
+    this.saveButton = this.addRibbonIcon("save", "Save vault to GitHub", () => void this.triggerManualSync());
+
     this.addSettingTab(new MultiSyncSettingsTab(this.app, this));
 
     this.addCommand({
@@ -78,7 +87,8 @@ export default class MultiSyncPlugin extends Plugin {
       // "create" event for every existing file, which queued a whole-vault sync
       // on every start that raced the sync-on-open (issue #18).
       this.registerVaultEvents();
-      void this.runSync("open");
+      if (this.settings.autoSync) void this.runSync("open");
+      else void this.refreshUnsaved();
     });
 
     // Mobile apps are mostly suspended and resumed rather than closed, so sync
@@ -114,6 +124,7 @@ export default class MultiSyncPlugin extends Plugin {
   }
 
   onunload(): void {
+    if (this.unsavedTimer !== null) window.clearTimeout(this.unsavedTimer);
     // Flush pending changes on close (Obsidian does not await onunload)
     if (this.syncQueue) {
       void this.syncQueue.flushNow();
@@ -156,15 +167,49 @@ export default class MultiSyncPlugin extends Plugin {
   }
 
   private registerVaultEvents(): void {
-    const changed = (file: TAbstractFile) => {
-      if (!this.syncQueue || !this.settings.autoSync) return;
-      if (this.isInternalPath(file.path)) return;
-      this.syncQueue.enqueue();
-    };
+    const changed = (file: TAbstractFile) => this.onVaultChange(file.path);
     this.registerEvent(this.app.vault.on("create", changed));
     this.registerEvent(this.app.vault.on("modify", changed));
     this.registerEvent(this.app.vault.on("delete", changed));
     this.registerEvent(this.app.vault.on("rename", changed));
+  }
+
+  private onVaultChange(path: string): void {
+    if (!this.syncQueue || this.isInternalPath(path)) return;
+    if (this.settings.autoSync) {
+      this.syncQueue.enqueue();
+      return;
+    }
+    // A download also reports changed files, so compare instead of assuming an edit.
+    if (this.unsavedTimer !== null) window.clearTimeout(this.unsavedTimer);
+    this.unsavedTimer = window.setTimeout(() => {
+      this.unsavedTimer = null;
+      void this.refreshUnsaved();
+    }, UNSAVED_DELAY_MS);
+  }
+
+  /** Save-on-click mode: show whether there is anything to save. */
+  private async refreshUnsaved(): Promise<void> {
+    const sync = this.gitSync;
+    if (!sync || this.settings.autoSync) return;
+    try {
+      const unsaved = await sync.hasUnsavedChanges();
+      if (this.gitSync !== sync || this.settings.autoSync) return;
+      // Errors, conflicts and waiting deletions stay visible.
+      if (this.status === "idle" || this.status === "unsaved") this.setStatus(unsaved ? "unsaved" : "idle");
+    } catch { /* only a marker */ }
+  }
+
+  /** Off means nothing is uploaded or downloaded until the user saves. */
+  async setAutoSync(on: boolean): Promise<void> {
+    this.settings.autoSync = on;
+    await this.saveSettings();
+    if (on) {
+      await this.runSync("resume");
+    } else {
+      this.syncQueue?.clear();
+      await this.refreshUnsaved();
+    }
   }
 
   /** Vault root on desktop; empty string on mobile, where the adapter has no filesystem path. */
@@ -199,7 +244,10 @@ export default class MultiSyncPlugin extends Plugin {
   }
 
   setStatus(status: SyncStatus, detail?: string): void {
+    this.status = status;
     this.statusBar.set(status, detail);
+    this.saveButton?.toggleClass("git-sync-unsaved", status === "unsaved");
+    this.saveButton?.setAttribute("aria-label", status === "unsaved" ? "Save vault to GitHub (unsaved changes)" : "Save vault to GitHub");
   }
 
   /** True once the vault is linked to a repo and the sync engine is running. */
@@ -304,11 +352,16 @@ export default class MultiSyncPlugin extends Plugin {
       new Notice("Git Sync: not connected. Add your repository and token in the plugin settings.");
       return;
     }
+    // Obsidian writes edits to disk a moment after typing; include the latest ones.
+    try {
+      await this.app.workspace.getActiveViewOfType(TextFileView)?.save();
+    } catch { /* sync what is on disk */ }
     await this.runSync("manual");
   }
 
   private async runSync(trigger: SyncTrigger): Promise<void> {
     if (!this.gitSync) return;
+    if (trigger !== "manual" && !this.settings.autoSync) return; // save-on-click mode
     this.setStatus(trigger === "manual" ? "pushing" : "pulling");
     await this.report(await this.gitSync.sync(), trigger);
   }

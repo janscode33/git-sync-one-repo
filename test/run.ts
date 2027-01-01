@@ -30,6 +30,7 @@ const tokens: Record<string, any> = {
   ghp_classic: { repos: [notes], write: true },
 };
 let flaky = false;
+let activeView: any = null;
 const mainDoc = { visibilityState: "visible" };
 const server = http.createServer((req, res) => {
   const auth = req.headers.authorization ?? "";
@@ -59,7 +60,7 @@ function device(name: string, upstreamOn = false, secrets?: Map<string, string>)
   fs.mkdirSync(path.join(root, ".obsidian/plugins/git-sync-one-repo"), { recursive: true });
   const app = {
     vault: { adapter: new (DiskAdapter as any)(root), configDir: ".obsidian", getName: () => name },
-    workspace: { onLayoutReady() {}, on() {}, containerEl: { ownerDocument: mainDoc } },
+    workspace: { onLayoutReady() {}, on() {}, getActiveViewOfType: () => activeView, containerEl: { ownerDocument: mainDoc } },
     plugins: { enabledPlugins: new Set(upstreamOn ? ["git-obsi-sync"] : []) },
   };
   if (secrets) (app as any).secretStorage = { setSecret: (k: string, v: string) => { assert.match(k, /^[a-z0-9-]+$/); secrets.set(k, v); }, getSecret: (k: string) => secrets.get(k) ?? null };
@@ -252,6 +253,32 @@ test("the timer checks even if the plugin was loaded from the Settings window", 
     mainDoc.visibilityState = "visible"; tick(); await settle();
     assert.equal(d.plugin.lastCheck?.result, "changes found"); assert.equal(d.read("from-ipad.md"), "hi\n");
   } finally { g.activeDocument = real; mainDoc.visibilityState = "visible"; }
+});
+test("save-on-click mode: nothing moves until a save, and a save is one commit", async () => {
+  const count = () => Number(execFileSync("git", ["-C", bare, "rev-list", "--count", "main"]).toString());
+  const a = await connected("man-a"), other = await connected("man-b"); await a.sync(); await other.sync();
+  const marked = (d: any) => d.plugin.status === "unsaved" && d.plugin.saveButton.on.has("git-sync-unsaved");
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  a.plugin.settings.syncIntervalMs = 50; a.write("pending.md", "x\n"); a.plugin.onVaultChange("pending.md"); await a.plugin.setAutoSync(false); // turned off while a sync was waiting
+  assert.ok(marked(a)); const before = count(), local = execFileSync("git", ["-C", a.root, "rev-list", "--count", "main"]).toString(); sent.length = 0;
+  for (let i = 0; i < 200; i++) { a.write("heavy.md", `edit ${i}\n`); a.plugin.onVaultChange("heavy.md"); if (i % 50 === 0) await wait(60); }
+  await a.plugin.runSync("open"); await a.plugin.runSync("resume"); await a.plugin.runSync("auto"); await a.plugin.syncQueue.flushNow(); await a.plugin.checkIfDue(Date.now() + 1e9); await wait(1800);
+  assert.deepEqual(sent, [], "no contact with GitHub"); assert.equal(count(), before); assert.equal(execFileSync("git", ["-C", a.root, "rev-list", "--count", "main"]).toString(), local, "no local commits either"); assert.ok(marked(a));
+  // restart with unsaved edits: still marked, still nothing sent
+  const again = device("man-a"); again.plugin.data = a.plugin.data; await again.plugin.onload(); await again.plugin.refreshUnsaved(); assert.ok(marked(again)); assert.deepEqual(sent, []);
+  // the button saves everything as one commit
+  again.plugin.saveButton.click(); for (let i = 0; i < 100 && again.plugin.status !== "idle"; i++) await wait(50);
+  assert.equal(count(), before + 1); assert.equal(marked(again), false); await other.sync(); assert.equal(other.read("heavy.md"), "edit 199\n"); assert.ok(other.has("pending.md"));
+  await again.plugin.triggerManualSync(); assert.equal(count(), before + 1, "saving with nothing new adds nothing");
+  // downloaded changes are not mistaken for unsaved edits
+  other.write("down.md", "d\n"); await other.sync(); await again.plugin.triggerManualSync(); again.plugin.onVaultChange("down.md"); await wait(1800); assert.equal(again.plugin.status, "idle"); assert.equal(again.read("down.md"), "d\n");
+  // offline save: stays unsaved on disk, and goes out with the next save
+  again.write("off.md", "o\n"); const url = process.env.TEST_SERVER; process.env.TEST_SERVER = "http://127.0.0.1:1"; await again.plugin.triggerManualSync(); process.env.TEST_SERVER = url;
+  assert.equal(again.plugin.status, "error"); assert.equal(await again.plugin.gitSync.hasUnsavedChanges(), true); await again.plugin.triggerManualSync(); assert.ok(onServer().includes("off.md")); assert.equal(await again.plugin.gitSync.hasUnsavedChanges(), false);
+  // typing that Obsidian has not written to disk yet is part of the save
+  activeView = { save: async () => again.write("typed.md", "last words\n") }; await again.plugin.triggerManualSync(); activeView = null; await other.sync(); assert.equal(other.read("typed.md"), "last words\n");
+  // turning auto-sync back on catches up straight away
+  again.write("back.md", "b\n"); await again.plugin.setAutoSync(true); assert.ok(onServer().includes("back.md"));
 });
 test("nothing else was contacted", () => {
   for (const s of sent) assert.match(s, /^(GET|POST) https:\/\/(github\.com\/me\/notes\.git\/|api\.github\.com\/(repos\/me\/(notes|site)$|user\/repos\?visibility=private))/);

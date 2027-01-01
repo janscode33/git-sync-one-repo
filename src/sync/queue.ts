@@ -34,12 +34,17 @@ export class SyncQueue {
     return this.dirty || this.running;
   }
 
-  /** Drop pending changes and never sync again (disconnecting). */
-  cancel(): void {
-    this.cancelled = true;
+  /** Forget pending changes without syncing them (auto-sync was turned off). */
+  clear(): void {
     this.dirty = false;
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
+  }
+
+  /** Drop pending changes and never sync again (disconnecting). */
+  cancel(): void {
+    this.cancelled = true;
+    this.clear();
   }
 
   /** Sync now if there are pending changes (app going to background / closing). */

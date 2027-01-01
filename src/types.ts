@@ -28,6 +28,7 @@ export type SyncStatus =
   | "pushing"
   | "conflict"
   | "waiting"
+  | "unsaved"
   | "error"
   | "connecting";
 

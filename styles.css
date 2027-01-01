@@ -4,6 +4,11 @@
   cursor: pointer;
 }
 
+/* Save button: something is waiting to be saved */
+.git-sync-unsaved {
+  color: var(--text-accent);
+}
+
 /* Conflict modal */
 .git-sync-conflict-diff {
   background: var(--background-secondary);

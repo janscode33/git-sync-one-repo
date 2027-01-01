@@ -944,6 +944,26 @@ export class GitSync {
     });
   }
 
+  /** Whether this device has anything a sync would upload. Never commits or contacts GitHub. */
+  hasUnsavedChanges(): Promise<boolean> {
+    return this.exclusive(async () => {
+      if (!(await this.hasLocalBranch())) return false;
+      const rows = await git.statusMatrix({ fs: this.fs, dir: this.dir, filter: (f) => this.isUploadable(f) });
+      for (const [file, head, work, stage] of rows) {
+        if (head === 1 && work === 1 && stage === 1) continue;
+        if (work !== 0 && (await this.isOversized(file))) continue; // would be skipped anyway
+        return true;
+      }
+      try {
+        // Committed earlier but not uploaded, e.g. because the device was offline.
+        const uploaded = await git.resolveRef({ fs: this.fs, dir: this.dir, ref: `refs/remotes/origin/${DEFAULT_BRANCH}` });
+        return uploaded !== (await this.localHead());
+      } catch {
+        return false;
+      }
+    });
+  }
+
   /** Put back files that are missing here, from this device's last commit. */
   restoreFiles(paths: string[]): Promise<void> {
     return this.exclusive(async () => {
