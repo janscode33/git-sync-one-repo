@@ -1,4 +1,4 @@
-import "./globals"; // must come first
+import { ticks } from "./globals"; // must come first
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "http";
@@ -30,6 +30,7 @@ const tokens: Record<string, any> = {
   ghp_classic: { repos: [notes], write: true },
 };
 let flaky = false;
+const mainDoc = { visibilityState: "visible" };
 const server = http.createServer((req, res) => {
   const auth = req.headers.authorization ?? "";
   const key = auth.startsWith("Basic ") ? Buffer.from(auth.slice(6), "base64").toString().split(":")[1] : auth.replace("Bearer ", "");
@@ -58,7 +59,7 @@ function device(name: string, upstreamOn = false, secrets?: Map<string, string>)
   fs.mkdirSync(path.join(root, ".obsidian/plugins/git-sync-one-repo"), { recursive: true });
   const app = {
     vault: { adapter: new (DiskAdapter as any)(root), configDir: ".obsidian", getName: () => name },
-    workspace: { onLayoutReady() {} },
+    workspace: { onLayoutReady() {}, on() {}, containerEl: { ownerDocument: mainDoc } },
     plugins: { enabledPlugins: new Set(upstreamOn ? ["git-obsi-sync"] : []) },
   };
   if (secrets) (app as any).secretStorage = { setSecret: (k: string, v: string) => { assert.match(k, /^[a-z0-9-]+$/); secrets.set(k, v); }, getSecret: (k: string) => secrets.get(k) ?? null };
@@ -238,6 +239,19 @@ test("checks pick up changes without commits or uploads of their own", async () 
   const saved = tokens.github_pat_good; delete tokens.github_pat_good; notices.length = 0; for (let i = 0; i < 3; i++) await check(b); tokens.github_pat_good = saved;
   assert.equal(notices.length, 1); assert.match(notices[0], /rejected the token/); await check(b);
   const url = process.env.TEST_SERVER; process.env.TEST_SERVER = "http://127.0.0.1:1"; notices.length = 0; await check(b); process.env.TEST_SERVER = url; assert.deepEqual(notices, []);
+});
+test("the timer checks even if the plugin was loaded from the Settings window", async () => {
+  const g = globalThis as any, real = g.activeDocument; const other = await connected("win-other");
+  const settingsWindow = { visibilityState: "visible" }; g.activeDocument = settingsWindow;
+  try {
+    const d = device("win"); await d.plugin.onload(); const tick = ticks[ticks.length - 1]; await d.plugin.connectRepo("me/notes", "github_pat_good"); await d.sync();
+    settingsWindow.visibilityState = "hidden"; g.activeDocument = mainDoc; // Settings closed
+    other.write("from-ipad.md", "hi\n"); await other.sync();
+    const settle = async () => { for (let i = 0; i < 100 && (d.plugin.checking || i < 3); i++) await new Promise((r) => setTimeout(r, 50)); };
+    mainDoc.visibilityState = "hidden"; tick(); await settle(); assert.equal(d.plugin.lastCheck, null, "no checks while hidden");
+    mainDoc.visibilityState = "visible"; tick(); await settle();
+    assert.equal(d.plugin.lastCheck?.result, "changes found"); assert.equal(d.read("from-ipad.md"), "hi\n");
+  } finally { g.activeDocument = real; mainDoc.visibilityState = "visible"; }
 });
 test("nothing else was contacted", () => {
   for (const s of sent) assert.match(s, /^(GET|POST) https:\/\/(github\.com\/me\/notes\.git\/|api\.github\.com\/(repos\/me\/(notes|site)$|user\/repos\?visibility=private))/);

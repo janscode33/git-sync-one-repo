@@ -1,7 +1,7 @@
 {
   "id": "git-sync-one-repo",
   "name": "Git Sync One Repo",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minAppVersion": "1.0.1",
   "description": "Sync your vault with one GitHub repository, using a token limited to that repository. Fork of Git Sync.",
   "author": "janscode33 (fork of Git Sync by Livan Kumar)",

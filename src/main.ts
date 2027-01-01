@@ -46,6 +46,8 @@ export default class MultiSyncPlugin extends Plugin {
   private lastInputTime = 0;
   private checking = false;
   private lastSyncFailed = false;
+  /** Outcome of the last check since Obsidian opened, shown in settings. */
+  lastCheck: { time: number; result: string } | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -81,7 +83,10 @@ export default class MultiSyncPlugin extends Plugin {
 
     // Mobile apps are mostly suspended and resumed rather than closed, so sync
     // pending edits when leaving and pick up other devices' changes on return.
-    const doc = activeDocument; // the main window's document at load time
+    // Always the main window: `activeDocument` is whichever window had focus, and
+    // since Obsidian 1.13 that is the Settings window when the plugin is turned on
+    // or updated from there. Once closed, it counts as hidden for good.
+    const doc = this.app.workspace.containerEl.ownerDocument;
     this.registerDomEvent(doc, "visibilitychange", () => {
       if (!this.syncQueue) return;
       if (doc.visibilityState === "hidden") {
@@ -91,12 +96,20 @@ export default class MultiSyncPlugin extends Plugin {
       }
     });
 
-    const noteInput = () => { this.lastInputTime = Date.now(); };
-    this.registerDomEvent(doc, "keydown", noteInput, { capture: true });
-    this.registerDomEvent(doc, "pointerdown", noteInput, { capture: true });
-    this.registerDomEvent(doc, "pointerup", noteInput, { capture: true }); // end of a drag on a canvas
+    const watchInput = (d: Document) => {
+      const noteInput = () => { this.lastInputTime = Date.now(); };
+      this.registerDomEvent(d, "keydown", noteInput, { capture: true });
+      this.registerDomEvent(d, "pointerdown", noteInput, { capture: true });
+      this.registerDomEvent(d, "pointerup", noteInput, { capture: true }); // end of a drag on a canvas
+    };
+    watchInput(doc);
+    this.registerEvent(this.app.workspace.on("window-open", (win) => watchInput(win.doc)));
+
     this.registerInterval(window.setInterval(() => {
-      if (doc.visibilityState === "visible") void this.checkIfDue();
+      // A note popped out into its own window counts as visible too.
+      if (doc.visibilityState === "visible" || activeDocument.visibilityState === "visible") {
+        void this.checkIfDue();
+      }
     }, CHECK_TICK_MS));
   }
 
@@ -122,6 +135,7 @@ export default class MultiSyncPlugin extends Plugin {
     const sync = this.gitSync;
     try {
       const differs = await sync.hasRemoteDifference();
+      this.lastCheck = { time: now, result: differs ? "changes found" : "nothing new" };
       if (this.gitSync !== sync || this.syncQueue?.busy) return; // disconnected, or edited meanwhile
       if (differs) {
         await this.runSync("check");
@@ -131,6 +145,7 @@ export default class MultiSyncPlugin extends Plugin {
         this.setStatus("idle");
       }
     } catch (err) {
+      this.lastCheck = { time: now, result: `failed: ${err instanceof Error ? err.message : String(err)}` };
       // Being offline is normal and not worth a message; a dead token is.
       if (err instanceof TokenRejectedError) {
         await this.report({ success: false, conflictFiles: [], error: err.message }, "check");

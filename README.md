@@ -24,6 +24,7 @@ Added in 1.1.0:
 Added in 1.2.0:
 
 - While Obsidian is open and visible, it looks for changes from other devices every minute (adjustable). A check is one read of the repository's branch list. It makes no commits and no uploads, and a sync only starts if the two sides differ. Checks wait while you are typing or dragging.
+- 1.2.1 fixes checks (and syncing on return) not running on desktop after the plugin was turned on or updated from the Settings window. Settings now show when the last check ran and what it found.
 
 ## Setup
 

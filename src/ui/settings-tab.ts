@@ -146,7 +146,14 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
         })
       );
 
-    // ── Last sync time ────────────────────────────────────────────────────────
+    // ── Last check and sync time ────────────────────────────────────────────────────────
+    const check = this.plugin.lastCheck;
+    containerEl.createEl("p", {
+      text: check
+        ? `Last checked for changes: ${new Date(check.time).toLocaleTimeString()} (${check.result})`
+        : "Last checked for changes: not since Obsidian opened",
+      cls: "setting-item-description",
+    });
     if (settings.lastSyncTime > 0) {
       const lastSync = new Date(settings.lastSyncTime).toLocaleString();
       containerEl.createEl("p", {

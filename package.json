@@ -1,6 +1,6 @@
 {
   "name": "git-sync-one-repo",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Sync Obsidian vaults across devices via GitHub",
   "main": "main.js",
   "scripts": {
