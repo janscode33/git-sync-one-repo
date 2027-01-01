@@ -213,6 +213,32 @@ test("disconnecting cancels a sync that was waiting", async () => {
   await d.plugin.disconnect(); q.enqueue(); await q.flushNow(); await new Promise((r) => setTimeout(r, 250)); assert.ok(!onServer().includes("after.md"));
   const c = await connected("disc2"); c.plugin.settings.syncIntervalMs = 50; c.write("auto.md", "yes\n"); c.plugin.syncQueue.enqueue(); await new Promise((r) => setTimeout(r, 2500)); assert.ok(onServer().includes("auto.md"), "the timer itself works");
 });
+test("checks pick up changes without commits or uploads of their own", async () => {
+  const a = await connected("chk-a"), b = await connected("chk-b"); await a.sync(); await b.sync();
+  const count = () => Number(execFileSync("git", ["-C", bare, "rev-list", "--count", "main"]).toString());
+  const local = (d: any) => execFileSync("git", ["-C", d.root, "rev-list", "--count", "main"]).toString();
+  let now = Date.now() + 1e7; const check = (d: any) => d.plugin.checkIfDue((now += 61_000));
+  // an hour of idle checks on both devices
+  const before = count(), la = local(a), lb = local(b), data = JSON.stringify(a.plugin.data); sent.length = 0;
+  for (let i = 0; i < 60; i++) { await check(a); await check(b); }
+  assert.equal(count(), before); assert.equal(local(a), la); assert.equal(local(b), lb); assert.equal(JSON.stringify(a.plugin.data), data);
+  assert.equal(sent.length, 120); assert.ok(sent.every((s) => s === "GET https://github.com/me/notes.git/info/refs?service=git-upload-pack"), [...new Set(sent)].join());
+  // one real edit: exactly one commit in total, however often both check afterwards
+  a.write("live.md", "hello\n"); await a.sync(); assert.equal(count(), before + 1);
+  await check(b); assert.equal(b.read("live.md"), "hello\n"); b.plugin.syncQueue.enqueue(); await b.plugin.syncQueue.flushNow(); // Obsidian reports the written file as changed
+  for (let i = 0; i < 10; i++) { await check(a); await check(b); } assert.equal(count(), before + 1);
+  // not due, off, auto-sync off, typing, or edits waiting: no request at all
+  sent.length = 0; await b.plugin.checkIfDue(now + 30_000); b.plugin.settings.checkMinutes = 0; await check(b); b.plugin.settings.checkMinutes = 5; await check(b); b.plugin.settings.checkMinutes = 1;
+  b.plugin.settings.autoSync = false; await check(b); b.plugin.settings.autoSync = true; b.plugin.lastInputTime = now + 60_000; await check(b); b.plugin.lastInputTime = 0;
+  b.plugin.syncQueue.dirty = true; await check(b); b.plugin.syncQueue.dirty = false; assert.deepEqual(sent, []);
+  // a conflict is announced once and then left for the user
+  a.write("live.md", "AAA\n"); await a.sync(); b.write("live.md", "BBB\n"); notices.length = 0; for (let i = 0; i < 5; i++) await check(b);
+  assert.equal(notices.filter((n) => /two devices/.test(n)).length, 1); await b.plugin.gitSync.resolveConflict("live.md", "BBB\n");
+  // expired token: told once; other trouble stays quiet
+  const saved = tokens.github_pat_good; delete tokens.github_pat_good; notices.length = 0; for (let i = 0; i < 3; i++) await check(b); tokens.github_pat_good = saved;
+  assert.equal(notices.length, 1); assert.match(notices[0], /rejected the token/); await check(b);
+  const url = process.env.TEST_SERVER; process.env.TEST_SERVER = "http://127.0.0.1:1"; notices.length = 0; await check(b); process.env.TEST_SERVER = url; assert.deepEqual(notices, []);
+});
 test("nothing else was contacted", () => {
   for (const s of sent) assert.match(s, /^(GET|POST) https:\/\/(github\.com\/me\/notes\.git\/|api\.github\.com\/(repos\/me\/(notes|site)$|user\/repos\?visibility=private))/);
 });

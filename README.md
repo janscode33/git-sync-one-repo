@@ -21,6 +21,10 @@ Added in 1.1.0:
 - The token is kept in Obsidian's secret storage (Obsidian 1.11.4 or later).
 - Disconnecting cancels a sync that was waiting to start.
 
+Added in 1.2.0:
+
+- While Obsidian is open and visible, it looks for changes from other devices every minute (adjustable). A check is one read of the repository's branch list. It makes no commits and no uploads, and a sync only starts if the two sides differ. Checks wait while you are typing or dragging.
+
 ## Setup
 
 1. On GitHub: Settings → Developer settings → Personal access tokens → Fine-grained tokens.

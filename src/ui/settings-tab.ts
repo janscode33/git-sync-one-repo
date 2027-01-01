@@ -101,6 +101,22 @@ export class MultiSyncSettingsTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Check for changes from other devices")
+      .setDesc(
+        "While Obsidian is open and visible. A check only reads from GitHub: it makes no commits and no uploads. " +
+        "Needs auto-sync."
+      )
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOptions({ "1": "Every minute", "5": "Every 5 minutes", "15": "Every 15 minutes", "0": "Never" })
+          .setValue(String(settings.checkMinutes))
+          .onChange(async (val) => {
+            settings.checkMinutes = Number(val);
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName("Excluded patterns")
       .setDesc(
         "Extra files this device should not upload, one pattern per line " +

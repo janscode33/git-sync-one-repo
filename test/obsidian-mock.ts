@@ -47,5 +47,5 @@ export class Plugin {
   async loadData() { return this.data; }
   async saveData(d: any) { this.data = JSON.parse(JSON.stringify(d)); }
   addStatusBarItem() { return { addClass() {}, setText() {}, setAttribute() {}, addEventListener() {} }; }
-  addSettingTab() {} addCommand() {} registerEvent() {} registerDomEvent() {}
+  addSettingTab() {} addCommand() {} registerEvent() {} registerDomEvent() {} registerInterval(t: any) { clearInterval(t); }
 }

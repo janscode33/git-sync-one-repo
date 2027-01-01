@@ -4,6 +4,7 @@ export interface PluginSettings {
   repoName: string;              // e.g. "obsidian-my-vault"
   autoSync: boolean;             // auto-sync on file changes
   syncIntervalMs: number;        // debounce window
+  checkMinutes: number;          // look for other devices' changes this often (0 = never)
   excludePatterns: string[];     // extra glob patterns never uploaded from this device (e.g. "private/*")
   lastSyncTime: number;          // unix timestamp of last successful sync
   commitMessageTemplate: string; // e.g. "sync: {{datetime}}"
@@ -15,6 +16,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   repoName: "",
   autoSync: true,
   syncIntervalMs: 3000,
+  checkMinutes: 1,
   excludePatterns: [], // the config folder, .trash and .git are always excluded (see sync/paths.ts)
   lastSyncTime: 0,
   commitMessageTemplate: "sync: {{datetime}}",

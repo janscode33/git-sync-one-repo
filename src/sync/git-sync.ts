@@ -54,8 +54,10 @@ const LOCAL_BRANCH_REF = `refs/heads/${DEFAULT_BRANCH}`;
 const TREE_MODE = "040000";
 const LINE_RE = /^.*(\r?\n|$)/gm;
 
+export class TokenRejectedError extends Error {}
+
 function tokenRejected(): never {
-  throw new Error("GitHub rejected the token. It may have expired: disconnect, then enter a new one in the plugin settings.");
+  throw new TokenRejectedError("GitHub rejected the token. It may have expired: disconnect, then enter a new one in the plugin settings.");
 }
 
 function errCode(err: unknown): string | undefined {
@@ -917,6 +919,29 @@ export class GitSync {
     const now = new Date().toISOString().replace("T", " ").slice(0, 19);
     await this.commitLocal(`sync: ${now}`, undefined, approved);
     return this.exchange();
+  }
+
+  /**
+   * Whether the remote branch and this device's last commit differ. Read-only:
+   * one request for the branch list, no commit, no download and no upload.
+   * False while a conflict is open, because the user has to act first.
+   */
+  hasRemoteDifference(): Promise<boolean> {
+    return this.exclusive(async () => {
+      if (!(await this.hasLocalBranch()) || (await this.readMergeState())) return false;
+      // Signed in from the start: with onAuth, every check would take two requests.
+      const auth = Buffer.from(`${this.owner}:${this.token}`, "utf8").toString("base64");
+      const info = await git.getRemoteInfo({
+        http: this.http,
+        url: this.remoteUrl,
+        headers: { Authorization: `Basic ${auth}` },
+      }).catch((err: unknown) => {
+        if ((err as { data?: { statusCode?: number } }).data?.statusCode === 401) tokenRejected();
+        throw err;
+      });
+      const remote = (info.refs as RemoteRefs | undefined)?.heads?.[DEFAULT_BRANCH];
+      return remote !== undefined && remote !== (await this.localHead());
+    });
   }
 
   /** Put back files that are missing here, from this device's last commit. */

@@ -7,17 +7,23 @@ import { StatusBarItem } from "./ui/status-bar";
 import { ConflictModal } from "./ui/conflict-modal";
 import { DeletionModal } from "./ui/deletion-modal";
 import { TokenStore } from "./token-store";
-import { GitSync } from "./sync/git-sync";
+import { GitSync, TokenRejectedError } from "./sync/git-sync";
 import { SyncQueue } from "./sync/queue";
 import { makeExcludeMatcher, makeInternalMatcher } from "./sync/paths";
 import { checkStillPrivate, parseRepo, UploadBlockedError, verifyAccess } from "./github/api";
 import { PRIVACY_CHECK_MS, UPSTREAM_PLUGIN_ID } from "./constants";
 
 /** How a sync was started; decides how loudly its result is reported. */
-type SyncTrigger = "manual" | "auto" | "open" | "resume";
+type SyncTrigger = "manual" | "auto" | "open" | "resume" | "check";
 
 /** Sync again on returning to the app if the last sync is older than this. */
 const RESUME_SYNC_AFTER_MS = 60_000;
+
+/** How often to look whether a check for other devices' changes is due. */
+const CHECK_TICK_MS = 10_000;
+
+/** No check this soon after a key press or tap, so a file is not replaced mid-edit. */
+const IDLE_BEFORE_CHECK_MS = 5_000;
 
 export default class MultiSyncPlugin extends Plugin {
   settings!: PluginSettings;
@@ -36,6 +42,10 @@ export default class MultiSyncPlugin extends Plugin {
   /** Deletions the user chose to decide on later; not asked again until they change. */
   private postponedDeletions = "";
   private lastOversizedNotice = "";
+  private lastCheckTime = 0;
+  private lastInputTime = 0;
+  private checking = false;
+  private lastSyncFailed = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -80,12 +90,53 @@ export default class MultiSyncPlugin extends Plugin {
         void this.runSync("resume");
       }
     });
+
+    const noteInput = () => { this.lastInputTime = Date.now(); };
+    this.registerDomEvent(doc, "keydown", noteInput, { capture: true });
+    this.registerDomEvent(doc, "pointerdown", noteInput, { capture: true });
+    this.registerDomEvent(doc, "pointerup", noteInput, { capture: true }); // end of a drag on a canvas
+    this.registerInterval(window.setInterval(() => {
+      if (doc.visibilityState === "visible") void this.checkIfDue();
+    }, CHECK_TICK_MS));
   }
 
   onunload(): void {
     // Flush pending changes on close (Obsidian does not await onunload)
     if (this.syncQueue) {
       void this.syncQueue.flushNow();
+    }
+  }
+
+  /**
+   * Pick up other devices' changes while Obsidian stays open. Only reads from
+   * GitHub, and starts a sync only if there is something to exchange.
+   */
+  private async checkIfDue(now = Date.now()): Promise<void> {
+    const { autoSync, checkMinutes } = this.settings;
+    if (!this.gitSync || !autoSync || checkMinutes <= 0 || this.checking) return;
+    if (now - this.lastCheckTime < checkMinutes * 60_000) return;
+    if (this.syncQueue?.busy || now - this.lastInputTime < IDLE_BEFORE_CHECK_MS) return; // that sync, or the next tick
+
+    this.checking = true;
+    this.lastCheckTime = now;
+    const sync = this.gitSync;
+    try {
+      const differs = await sync.hasRemoteDifference();
+      if (this.gitSync !== sync || this.syncQueue?.busy) return; // disconnected, or edited meanwhile
+      if (differs) {
+        await this.runSync("check");
+      } else if (this.lastSyncFailed) {
+        this.lastSyncFailed = false; // back online with nothing to exchange
+        this.lastErrorNotice = "";
+        this.setStatus("idle");
+      }
+    } catch (err) {
+      // Being offline is normal and not worth a message; a dead token is.
+      if (err instanceof TokenRejectedError) {
+        await this.report({ success: false, conflictFiles: [], error: err.message }, "check");
+      }
+    } finally {
+      this.checking = false;
     }
   }
 
@@ -255,7 +306,7 @@ export default class MultiSyncPlugin extends Plugin {
   private async report(result: SyncResult, trigger: SyncTrigger): Promise<void> {
     if (result.conflictFiles.length > 0) {
       this.setStatus("conflict");
-      if (trigger === "auto") {
+      if (trigger === "auto" || trigger === "check") {
         new Notice(
           `Git Sync paused: ${result.conflictFiles.length} file(s) changed on two devices. ` +
           "Run “Sync vault now” to choose which version to keep."
@@ -266,6 +317,7 @@ export default class MultiSyncPlugin extends Plugin {
       return;
     }
 
+    this.lastSyncFailed = !result.success;
     if (result.success) {
       this.lastErrorNotice = "";
       this.settings.lastSyncTime = Date.now();

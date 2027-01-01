@@ -29,6 +29,11 @@ export class SyncQueue {
     this.debounceTimer = window.setTimeout(() => void this.flush(), this.delayMs());
   }
 
+  /** True while edits are waiting to be synced or are being synced. */
+  get busy(): boolean {
+    return this.dirty || this.running;
+  }
+
   /** Drop pending changes and never sync again (disconnecting). */
   cancel(): void {
     this.cancelled = true;
